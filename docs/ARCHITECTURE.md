@@ -79,6 +79,9 @@ Instead, `arctic-core` uses a single-pass state machine over the `.py` source:
 - **Delimiter recognition:** A line is treated as a cell delimiter **only if**:
   1. The lexer is in `Normal` state at the start of the line (not inside a multiline string).
   2. `# %%` starts at **column 0** (indented `# %%` inside functions/classes is ignored as a normal comment).
+- **Headers with an id always start a cell**, whatever came before, so unfinished code cannot take in later cells. A line inside a string that looks like one gets a `# ` on emit (`ESCAPED_MARKER_IN_STRING`).
+- **Escapes:** inside code, every spelling of the marker (`# %%`, `#%%`, `#<tab>%%`) gets one more `# `. Inside Markdown, raw text and cell magics, a line starting with `%% ` is written `# \%% `.
+- **Fixed key order:** metadata is sorted, so the same notebook always gives the same bytes.
 - **Fault tolerance:** Does *not* require valid Python AST—magics (`%timeit`), shell lines (`!ls`), non-Python cells (`%%sql`), and syntax errors pass through cleanly.
 
 ### 4.2 Percent-Format Grammar (`py/frontmatter.rs`, `py/header.rs`, `py/markdown.rs`)

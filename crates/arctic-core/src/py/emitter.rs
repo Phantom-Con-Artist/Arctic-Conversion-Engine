@@ -1,7 +1,7 @@
 use crate::ir::{
     CellType, ConvertOptions, Diagnostic, EngineResult, MetadataPolicy, NotebookIR, Severity,
 };
-use crate::normalize::apply_line_endings;
+use crate::normalize::{apply_line_endings, sort_keys};
 use crate::py::frontmatter::emit_frontmatter;
 use crate::py::header::emit_cell_header;
 use crate::py::magic::transform_code_for_py;
@@ -32,7 +32,7 @@ pub fn emit_py(
     }
 
     if options.metadata_policy == MetadataPolicy::All {
-        if let Some(fm) = emit_frontmatter(&notebook.metadata) {
+        if let Some(fm) = emit_frontmatter(&sort_keys(&notebook.metadata)) {
             out.push_str(&fm);
             if !notebook.cells.is_empty() {
                 out.push('\n');
@@ -48,7 +48,12 @@ pub fn emit_py(
         let header = emit_cell_header(
             cell.cell_type,
             &cell.id,
-            &cell.metadata,
+            &sort_keys(&cell.metadata),
+            cell.attachments
+                .as_ref()
+                .filter(|a| options.embed_attachments && !a.is_empty())
+                .map(sort_keys)
+                .as_ref(),
             options.metadata_policy,
         );
         out.push_str(&header);

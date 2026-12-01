@@ -2,11 +2,16 @@ use serde_json::{Map, Value};
 
 use crate::ir::{CellType, Diagnostic, MetadataPolicy, Severity};
 
+/// Colab keeps an `id` of its own in the metadata; in a header, `id` is the cell's.
+const METADATA_ID: &str = "metadata.id";
+const ATTACHMENTS: &str = "arctic_attachments";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedHeader {
     pub cell_type: CellType,
     pub id: Option<String>,
     pub metadata: Map<String, Value>,
+    pub attachments: Option<Map<String, Value>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -90,11 +95,23 @@ pub fn parse_cell_header(line: &str, line_number: usize, cell_index: usize) -> P
     let id = metadata
         .remove("id")
         .and_then(|v| v.as_str().map(str::to_string));
+    if let Some(own) = metadata.remove(METADATA_ID) {
+        metadata.insert("id".to_string(), own);
+    }
+    let is_bundle = |v: &Value| v.as_object().is_some_and(|m| !m.is_empty() && m.values().all(Value::is_object));
+    let attachments = match metadata.get(ATTACHMENTS) {
+        Some(v) if is_bundle(v) => metadata.remove(ATTACHMENTS).and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        }),
+        _ => None,
+    };
 
     ParsedHeader {
         cell_type,
         id,
         metadata,
+        attachments,
         diagnostics,
     }
 }
@@ -228,6 +245,7 @@ pub fn emit_cell_header(
     cell_type: CellType,
     id: &str,
     metadata: &Map<String, Value>,
+    attachments: Option<&Map<String, Value>>,
     policy: MetadataPolicy,
 ) -> String {
     let mut header = match cell_type {
@@ -248,9 +266,8 @@ pub fn emit_cell_header(
     match policy {
         MetadataPolicy::All => {
             for (k, v) in metadata {
-                if k != "id" {
-                    out_meta.insert(k.clone(), v.clone());
-                }
+                let key = if k == "id" { METADATA_ID } else { k };
+                out_meta.insert(key.to_string(), v.clone());
             }
         }
         MetadataPolicy::Minimal => {
@@ -261,6 +278,10 @@ pub fn emit_cell_header(
             }
         }
         MetadataPolicy::None => unreachable!(),
+    }
+
+    if let Some(map) = attachments {
+        out_meta.insert(ATTACHMENTS.to_string(), Value::Object(map.clone()));
     }
 
     if !out_meta.is_empty() {

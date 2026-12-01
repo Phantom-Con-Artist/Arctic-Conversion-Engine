@@ -5,6 +5,9 @@
 /// so `# %%` inside string literals never splits a cell, while tolerating IPython magics,
 /// non-Python cell magics, and work-in-progress syntax errors.
 
+use crate::py::header::parse_cell_header;
+use crate::py::magic::is_line_magic_or_shell;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StringKind {
     quote: u8, // b'\'' or b'"'
@@ -16,8 +19,10 @@ struct StringKind {
 enum ContextFrame {
     /// Inside a string literal.
     String(StringKind),
-    /// Inside an `{ ... }` expression embedded within an f-string (tracks nested `{}` braces).
-    FStringExpr { brace_depth: usize },
+    /// Inside an `{ ... }` expression embedded within an f-string (tracks nested brackets).
+    FStringExpr { depth: usize },
+    /// After the `:` of such an expression: plain text, where `#` and quotes mean nothing.
+    FormatSpec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,14 +61,35 @@ pub fn is_delimiter_line(line: &str) -> bool {
     )
 }
 
-/// Lex LF-normalized Python source into annotated lines plus unclosed-string detection.
+/// A marker whose header carries a cell id. Only a person's own text can look like one by
+/// accident, and the emitter escapes that, so it always starts a cell: code that was never
+/// finished cannot take in the cells after it.
+pub fn is_header_with_id(line: &str) -> bool {
+    is_delimiter_line(line) && parse_cell_header(line, 0, 0).id.is_some()
+}
+
+/// Lex a whole LF-normalized `.py` file into annotated lines plus unclosed-string detection.
 pub fn lex_lines_with_info(source: &str) -> LexResult<'_> {
+    lex(source, true)
+}
+
+/// Lex one cell's LF-normalized source. Nothing inside it ends it.
+pub fn lex_lines(source: &str) -> Vec<LexedLine<'_>> {
+    lex(source, false).lines
+}
+
+fn lex(source: &str, whole_file: bool) -> LexResult<'_> {
     let mut stack: Vec<ContextFrame> = Vec::new();
     let mut string_open_line: Option<usize> = None;
+    let mut first_unclosed: Option<usize> = None;
     let mut out = Vec::new();
 
     for (idx, line) in source.split('\n').enumerate() {
         let line_number = idx + 1;
+        if whole_file && !stack.is_empty() && is_header_with_id(line) {
+            first_unclosed = first_unclosed.or(string_open_line);
+            stack.clear();
+        }
         let in_normal = stack.is_empty();
         let is_delim = in_normal && is_delimiter_line(line);
 
@@ -74,8 +100,9 @@ pub fn lex_lines_with_info(source: &str) -> LexResult<'_> {
             is_cell_delimiter: is_delim,
         });
 
-        // Delimiter lines are always comments, so stack remains empty.
-        if !is_delim {
+        // Delimiters are comments, and magics are not Python: neither opens a string.
+        // A magic must read the same here as after it was commented out.
+        if !is_delim && !(in_normal && is_line_magic_or_shell(line)) {
             let was_empty = stack.is_empty();
             advance_line_stack(&mut stack, line);
             if was_empty && !stack.is_empty() {
@@ -86,23 +113,17 @@ pub fn lex_lines_with_info(source: &str) -> LexResult<'_> {
         }
     }
 
+    if !stack.is_empty() {
+        first_unclosed = first_unclosed.or(string_open_line);
+    }
     LexResult {
         lines: out,
-        unclosed_string_line: if !stack.is_empty() {
-            string_open_line
-        } else {
-            None
-        },
+        unclosed_string_line: first_unclosed,
     }
 }
 
-/// Lex LF-normalized Python source into annotated lines.
-pub fn lex_lines(source: &str) -> Vec<LexedLine<'_>> {
-    lex_lines_with_info(source).lines
-}
-
 fn is_string_prefix_char(b: u8) -> bool {
-    matches!(b, b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U')
+    matches!(b, b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U' | b't' | b'T')
 }
 
 /// Inspect up to 2 prefix characters immediately preceding a quote.
@@ -117,7 +138,31 @@ fn inspect_string_prefix(bytes: &[u8], quote_idx: usize) -> bool {
     }
     bytes[start..quote_idx]
         .iter()
-        .any(|&b| b == b'f' || b == b'F')
+        .any(|&b| matches!(b, b'f' | b'F' | b't' | b'T'))
+}
+
+fn enclosing_string(stack: &[ContextFrame]) -> Option<StringKind> {
+    stack.iter().rev().find_map(|f| match f {
+        ContextFrame::String(kind) => Some(*kind),
+        _ => None,
+    })
+}
+
+/// How many bytes at `i` close the string around an expression, if they do.
+fn closes_enclosing_string(stack: &[ContextFrame], bytes: &[u8], i: usize) -> Option<usize> {
+    let kind = enclosing_string(stack)?;
+    let width = if kind.triple { 3 } else { 1 };
+    let found = bytes.get(i..i + width)?;
+    found.iter().all(|&b| b == kind.quote).then_some(width)
+}
+
+/// Leave the innermost string and everything inside it.
+fn unwind_string(stack: &mut Vec<ContextFrame>) {
+    while let Some(frame) = stack.pop() {
+        if matches!(frame, ContextFrame::String(_)) {
+            break;
+        }
+    }
 }
 
 fn advance_line_stack(stack: &mut Vec<ContextFrame>, line: &str) {
@@ -133,19 +178,29 @@ fn advance_line_stack(stack: &mut Vec<ContextFrame>, line: &str) {
                     // Comment runs to end of line.
                     break;
                 }
-                if let Some(ContextFrame::FStringExpr { brace_depth }) = stack.last_mut() {
-                    if b == b'{' {
-                        *brace_depth += 1;
-                        i += 1;
-                        continue;
-                    } else if b == b'}' {
-                        if *brace_depth == 0 {
+                if let Some(ContextFrame::FStringExpr { depth }) = stack.last_mut() {
+                    match b {
+                        b'}' if *depth == 0 => {
                             stack.pop();
-                        } else {
-                            *brace_depth -= 1;
+                            i += 1;
+                            continue;
                         }
-                        i += 1;
-                        continue;
+                        b':' if *depth == 0 => {
+                            stack.push(ContextFrame::FormatSpec);
+                            i += 1;
+                            continue;
+                        }
+                        b'{' | b'(' | b'[' => {
+                            *depth += 1;
+                            i += 1;
+                            continue;
+                        }
+                        b'}' | b')' | b']' => {
+                            *depth = depth.saturating_sub(1);
+                            i += 1;
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
                 if b == b'\'' || b == b'"' {
@@ -163,6 +218,25 @@ fn advance_line_stack(stack: &mut Vec<ContextFrame>, line: &str) {
                 }
                 i += 1;
             }
+            Some(ContextFrame::FormatSpec) => {
+                let b = bytes[i];
+                if b == b'\\' {
+                    i += 2;
+                } else if b == b'}' {
+                    stack.pop();
+                    stack.pop();
+                    i += 1;
+                } else if b == b'{' {
+                    stack.push(ContextFrame::FStringExpr { depth: 0 });
+                    i += 1;
+                } else if let Some(width) = closes_enclosing_string(stack, bytes, i) {
+                    // Unfinished: the string ends before the expression does
+                    unwind_string(stack);
+                    i += width;
+                } else {
+                    i += 1;
+                }
+            }
             Some(ContextFrame::String(kind)) => {
                 let kind = *kind;
                 let b = bytes[i];
@@ -176,7 +250,7 @@ fn advance_line_stack(stack: &mut Vec<ContextFrame>, line: &str) {
                         i += 2;
                         continue;
                     }
-                    stack.push(ContextFrame::FStringExpr { brace_depth: 0 });
+                    stack.push(ContextFrame::FStringExpr { depth: 0 });
                     i += 1;
                     continue;
                 }
@@ -198,6 +272,11 @@ fn advance_line_stack(stack: &mut Vec<ContextFrame>, line: &str) {
                 i += 1;
             }
         }
+    }
+
+    // A format spec ends with its line unless the f-string may go on.
+    if stack.last() == Some(&ContextFrame::FormatSpec) && !matches!(enclosing_string(stack), Some(k) if k.triple) {
+        unwind_string(stack);
     }
 
     // Single-line (non-triple) strings only persist across newlines if ended with an odd number of backslashes.

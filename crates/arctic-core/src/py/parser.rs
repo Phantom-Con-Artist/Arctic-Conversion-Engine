@@ -17,6 +17,15 @@ pub fn parse_py(
     py_source: &str,
     options: &ConvertOptions,
 ) -> Result<EngineResult<NotebookIR>, EngineError> {
+    parse_py_noting_ids(py_source, options, &mut HashSet::new())
+}
+
+/// Also tells which ids were written in the file, rather than made up here.
+pub(crate) fn parse_py_noting_ids(
+    py_source: &str,
+    options: &ConvertOptions,
+    written_ids: &mut HashSet<String>,
+) -> Result<EngineResult<NotebookIR>, EngineError> {
     let (normalized, _) = normalize_input(py_source);
     let mut diagnostics = Vec::new();
 
@@ -163,6 +172,7 @@ pub fn parse_py(
 
         let id = match parsed_header.id {
             Some(candidate) if is_valid_cell_id(&candidate) && used_ids.insert(candidate.clone()) => {
+                written_ids.insert(candidate.clone());
                 candidate
             }
             Some(bad_or_dup) if options.generate_missing_ids => {
@@ -199,7 +209,7 @@ pub fn parse_py(
             metadata: parsed_header.metadata,
             execution_count: None,
             outputs,
-            attachments: None,
+            attachments: if parsed_header.cell_type == CellType::Code { None } else { parsed_header.attachments },
         });
     }
 

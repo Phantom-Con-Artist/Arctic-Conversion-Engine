@@ -1,3 +1,5 @@
+use serde_json::{Map, Value};
+
 use crate::ir::LineEndingPolicy;
 
 /// Strip an optional UTF-8 BOM and normalize line endings to `\n`.
@@ -40,6 +42,21 @@ pub fn lines_to_source(lines: &[String]) -> String {
     let joined = lines.concat();
     let (normalized, _) = normalize_input(&joined);
     normalized
+}
+
+/// Keys in one fixed order, all the way down: the same notebook must give the same bytes.
+pub fn sort_keys(map: &Map<String, Value>) -> Map<String, Value> {
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries.into_iter().map(|(k, v)| (k.clone(), sort_value(v))).collect()
+}
+
+fn sort_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(sort_keys(map)),
+        Value::Array(items) => Value::Array(items.iter().map(sort_value).collect()),
+        other => other.clone(),
+    }
 }
 
 #[cfg(test)]

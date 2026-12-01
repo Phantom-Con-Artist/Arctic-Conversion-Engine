@@ -11,6 +11,10 @@ export interface ConvertOptions {
   lineEndings?: LineEndingPolicy;
   generateMissingIds?: boolean;
   clearOutputsOnChange?: boolean;
+  /** Cell metadata keys the host owns: a merge keeps them from the existing notebook. */
+  preserveMetadataKeys?: string[];
+  /** Write pasted images into the cell headers, so the `.py` alone can give them back. */
+  embedAttachments?: boolean;
 }
 
 export interface Diagnostic {

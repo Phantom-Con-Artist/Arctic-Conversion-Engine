@@ -1,8 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::id::fnv1a_64;
-use crate::ir::{CellType, ConvertOptions, Diagnostic, EngineResult, NotebookIR, Severity};
-use crate::{emit_ipynb, parse_ipynb, parse_py, EngineError};
+use crate::ir::{CellType, ConvertOptions, Diagnostic, MetadataPolicy, EngineResult, NotebookIR, Severity};
+use crate::py::parser::parse_py_noting_ids;
+use crate::{emit_ipynb, parse_ipynb, EngineError};
 
 /// Merge an edited `.py` script into an existing `.ipynb` notebook, preserving
 /// cell execution outputs, execution counts, markdown attachments, and notebook metadata.
@@ -16,7 +17,8 @@ pub fn merge_py_into_ipynb(
     existing_ipynb_json: &str,
     options: &ConvertOptions,
 ) -> Result<EngineResult<String>, EngineError> {
-    let parsed_py = parse_py(py_source, options)?;
+    let mut written_ids = HashSet::new();
+    let parsed_py = parse_py_noting_ids(py_source, options, &mut written_ids)?;
     let parsed_old = parse_ipynb(existing_ipynb_json, options)?;
 
     let mut diagnostics = parsed_py.diagnostics;
@@ -25,7 +27,8 @@ pub fn merge_py_into_ipynb(
     let merged_ir = merge_notebooks(
         parsed_py.value,
         parsed_old.value,
-        options.clear_outputs_on_change,
+        options,
+        &written_ids,
         &mut diagnostics,
     );
 
@@ -38,7 +41,8 @@ pub fn merge_py_into_ipynb(
 pub fn merge_notebooks(
     mut new_nb: NotebookIR,
     old_nb: NotebookIR,
-    clear_outputs_on_change: bool,
+    options: &ConvertOptions,
+    written_ids: &HashSet<String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> NotebookIR {
     // Preserve existing notebook-level metadata if the `.py` file omitted frontmatter.
@@ -99,7 +103,7 @@ pub fn merge_notebooks(
                 match cell.cell_type {
                     CellType::Code => {
                         let source_changed = cell.source != old_cell.source;
-                        if clear_outputs_on_change && source_changed {
+                        if options.clear_outputs_on_change && source_changed {
                             cell.outputs = Some(Vec::new());
                             cell.execution_count = None;
                         } else {
@@ -108,16 +112,24 @@ pub fn merge_notebooks(
                             preserved_count += 1;
                         }
                     }
-                    CellType::Markdown => {
-                        cell.attachments = old_cell.attachments.clone();
+                    CellType::Markdown | CellType::Raw => {
+                        if old_cell.attachments.is_some() {
+                            cell.attachments = old_cell.attachments.clone();
+                        }
                         if cell.attachments.is_some() {
                             preserved_count += 1;
                         }
                     }
-                    CellType::Raw => {}
                 }
-                // Preserve old cell metadata keys if the `.py` header didn't carry metadata.
-                if cell.metadata.is_empty() && !old_cell.metadata.is_empty() {
+                // A header with an id says all there is to say about the cell, except what
+                // the host keeps for itself. Any other header may just be silent.
+                if options.metadata_policy == MetadataPolicy::All && written_ids.contains(&cell.id) {
+                    for key in &options.preserve_metadata_keys {
+                        if let (false, Some(v)) = (cell.metadata.contains_key(key), old_cell.metadata.get(key)) {
+                            cell.metadata.insert(key.clone(), v.clone());
+                        }
+                    }
+                } else if cell.metadata.is_empty() && !old_cell.metadata.is_empty() {
                     cell.metadata = old_cell.metadata.clone();
                 }
             }

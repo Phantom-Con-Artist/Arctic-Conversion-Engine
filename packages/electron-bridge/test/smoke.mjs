@@ -81,3 +81,11 @@ try {
 } finally {
   await client.terminate();
 }
+
+// 6. A worker that has ended answers no one, and says so at once
+await assert.rejects(() => client.version(), (err) => err.code === 'WORKER_ENDED');
+const ending = new ArcticWorkerClient();
+const asked = assert.rejects(ending.call('version'), (err) => err.code === 'WORKER_ENDED');
+await ending.terminate();
+await asked;
+console.log('OK: an ended worker rejects');

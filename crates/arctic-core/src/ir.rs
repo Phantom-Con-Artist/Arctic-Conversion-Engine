@@ -143,6 +143,12 @@ pub struct ConvertOptions {
     /// When merging `.py` into an existing `.ipynb`, clear `outputs` and `execution_count`
     /// for code cells whose source text changed. Defaults to `false`.
     pub clear_outputs_on_change: bool,
+    /// Cell metadata keys the host owns. They are not expected in the `.py`, so a merge
+    /// takes them from the existing notebook.
+    pub preserve_metadata_keys: Vec<String>,
+    /// Write attachments (pasted images) into the cell header, so a `.py` alone can give
+    /// them back. Off by default: they make long lines.
+    pub embed_attachments: bool,
 }
 
 impl Default for ConvertOptions {
@@ -153,6 +159,8 @@ impl Default for ConvertOptions {
             line_endings: LineEndingPolicy::default(),
             generate_missing_ids: true,
             clear_outputs_on_change: false,
+            preserve_metadata_keys: Vec::new(),
+            embed_attachments: false,
         }
     }
 }

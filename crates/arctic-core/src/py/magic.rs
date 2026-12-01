@@ -1,16 +1,6 @@
 use crate::ir::{Diagnostic, MagicPolicy, Severity};
-use crate::py::lexer::lex_lines;
-
-/// True if `rest` (after stripping `# ` chain) looks like the `%% ...` payload of a `# %%` delimiter.
-fn is_delimiter_payload(rest: &str) -> bool {
-    let Some(after_pct) = rest.strip_prefix("%%") else {
-        return false;
-    };
-    matches!(
-        after_pct.as_bytes().first(),
-        None | Some(b' ') | Some(b'\t') | Some(b'[')
-    )
-}
+use crate::py::lexer::{is_delimiter_line, is_header_with_id, lex_lines};
+use crate::py::markdown::{comment_line, uncomment_line};
 
 fn starts_with_ident_char(s: &str) -> bool {
     s.as_bytes()
@@ -78,13 +68,30 @@ fn strip_hash_space_chain(mut line: &str) -> (usize, &str) {
 
 /// True if the cell's first non-empty line is a raw cell magic OR an already-commented cell magic
 /// (`# %%bash`, `# # %%bash`, ...), which must be shifted by one `# ` level on emit for bijection.
+/// A lone `#` is what an empty line becomes, so it counts as empty here.
 fn cell_matches_magic_chain(source: &str) -> Option<usize> {
-    let first = source.lines().find(|l| !l.trim().is_empty())?;
-    let (depth, rest) = strip_hash_space_chain(first);
-    if is_cell_magic_line(rest) {
-        Some(depth)
-    } else {
-        None
+    let (depth, rest) = source
+        .split('\n')
+        .map(strip_hash_space_chain)
+        .find(|(_, rest)| !rest.trim().is_empty() && *rest != "#")?;
+    is_cell_magic_line(rest).then_some(depth)
+}
+
+/// Lines that get one more `# ` in the `.py`, and lose it on the way back: magics, every
+/// spelling of the cell marker, and both with any number of `# ` before them already.
+fn is_escaped_line(mut line: &str, in_normal_state: bool) -> bool {
+    loop {
+        if in_normal_state && (is_delimiter_line(line) || is_line_magic_or_shell(line)) {
+            return true;
+        }
+        // Even inside a string: in a file, a marker with an id always starts a cell
+        if is_header_with_id(line) {
+            return true;
+        }
+        match line.strip_prefix("# ") {
+            Some(rest) => line = rest,
+            None => return false,
+        }
     }
 }
 
@@ -99,31 +106,25 @@ pub fn transform_code_for_py(
         MagicPolicy::Preserve => source.to_string(),
         MagicPolicy::Comment => {
             if cell_matches_magic_chain(source).is_some() {
-                source
-                    .split('\n')
-                    .map(|line| {
-                        if line.is_empty() {
-                            "#".to_string()
-                        } else {
-                            format!("# {line}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                source.split('\n').map(comment_line).collect::<Vec<_>>().join("\n")
             } else {
                 lex_lines(source)
                     .into_iter()
                     .map(|ll| {
-                        let line = ll.text;
-                        if ll.in_normal_state {
-                            let (depth, rest) = strip_hash_space_chain(line);
-                            if is_line_magic_or_shell(rest)
-                                || (depth >= 1 && is_delimiter_payload(rest))
-                            {
-                                return format!("# {line}");
+                        if is_escaped_line(ll.text, ll.in_normal_state) {
+                            if !ll.in_normal_state {
+                                diagnostics.push(Diagnostic {
+                                    severity: Severity::Warning,
+                                    code: "ESCAPED_MARKER_IN_STRING".to_string(),
+                                    message: "A line inside a string looks like a cell marker with an id, so it gets a '# ' in the .py.".to_string(),
+                                    line: None,
+                                    cell_index: Some(cell_index),
+                                });
                             }
+                            format!("# {}", ll.text)
+                        } else {
+                            ll.text.to_string()
                         }
-                        line.to_string()
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
@@ -217,35 +218,15 @@ pub fn restore_code_from_py(source: &str, policy: MagicPolicy) -> String {
 
     if let Some(depth) = cell_matches_magic_chain(source) {
         if depth >= 1 {
-            return source
-                .split('\n')
-                .map(|line| {
-                    if let Some(rest) = line.strip_prefix("# ") {
-                        rest
-                    } else if let Some(rest) = line.strip_prefix('#') {
-                        rest
-                    } else {
-                        line
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            return source.split('\n').map(uncomment_line).collect::<Vec<_>>().join("\n");
         }
     }
 
     lex_lines(source)
         .into_iter()
-        .map(|ll| {
-            let line = ll.text;
-            if ll.in_normal_state {
-                let (depth, rest) = strip_hash_space_chain(line);
-                if (depth >= 1 && is_line_magic_or_shell(rest))
-                    || (depth >= 2 && is_delimiter_payload(rest))
-                {
-                    return line.strip_prefix("# ").unwrap_or(line).to_string();
-                }
-            }
-            line.to_string()
+        .map(|ll| match ll.text.strip_prefix("# ") {
+            Some(rest) if is_escaped_line(rest, ll.in_normal_state) => rest,
+            _ => ll.text,
         })
         .collect::<Vec<_>>()
         .join("\n")

@@ -33,19 +33,30 @@ export class ArcticWorkerClient {
       }
     });
 
-    this.worker.on('error', (err) => {
+    this.ended = null;
+    const end = (err) => {
+      this.ended ??= err;
       for (const entry of this.pending.values()) {
-        entry.reject(err);
+        entry.reject(this.ended);
       }
       this.pending.clear();
-    });
+    };
+    this.worker.on('error', (err) => end(new ArcticEngineError('WORKER_FAILED', err?.message ?? String(err))));
+    this.worker.on('exit', () => end(new ArcticEngineError('WORKER_ENDED', 'The conversion worker has ended.')));
   }
 
   call(method, ...args) {
+    // Nobody answers once the worker is gone, so nobody may wait
+    if (this.ended) return Promise.reject(this.ended);
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ id, method, args });
+      try {
+        this.worker.postMessage({ id, method, args });
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 

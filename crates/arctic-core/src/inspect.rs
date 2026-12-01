@@ -1,6 +1,6 @@
 use crate::ir::{
-    CellSummary, CellType, ConvertOptions, EngineResult, InputFormat, NotebookIR, NotebookSummary,
-    RoundtripReport,
+    CellSummary, CellType, ConvertOptions, Diagnostic, EngineResult, InputFormat, MetadataPolicy,
+    NotebookIR, NotebookSummary, RoundtripReport, Severity,
 };
 use crate::normalize::normalize_input;
 use crate::py::magic::{is_cell_magic, is_line_magic_or_shell};
@@ -163,17 +163,31 @@ pub fn verify_roundtrip(
     diagnostics.extend(back.diagnostics);
     diagnostics.extend(rt.diagnostics);
 
+    let with_metadata = options.metadata_policy == MetadataPolicy::All;
+    let same_head = !with_metadata || orig.value.metadata == rt.value.metadata;
+    if !same_head {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            code: "METADATA_DRIFT".to_string(),
+            message: "The notebook's own metadata does not come back the same.".to_string(),
+            line: None,
+            cell_index: None,
+        });
+    }
     let mut drifted_cells = Vec::new();
     let max_len = orig.value.cells.len().max(rt.value.cells.len());
     for i in 0..max_len {
         match (orig.value.cells.get(i), rt.value.cells.get(i)) {
             (Some(a), Some(b))
-                if a.id == b.id && a.cell_type == b.cell_type && a.source == b.source => {}
+                if a.id == b.id
+                    && a.cell_type == b.cell_type
+                    && a.source == b.source
+                    && (!with_metadata || a.metadata == b.metadata) => {}
             _ => drifted_cells.push(i),
         }
     }
 
-    let ok = drifted_cells.is_empty() && orig.value.cells.len() == rt.value.cells.len();
+    let ok = same_head && drifted_cells.is_empty() && orig.value.cells.len() == rt.value.cells.len();
     Ok(EngineResult::with_diagnostics(
         RoundtripReport {
             ok,
