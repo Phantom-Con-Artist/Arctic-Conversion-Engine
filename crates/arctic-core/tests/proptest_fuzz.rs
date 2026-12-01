@@ -132,7 +132,13 @@ fn arb_notebook() -> impl Strategy<Value = NotebookIR> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("ARCTIC_FUZZ_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000),
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn fuzz_strict_roundtrip_and_idempotency(nb in arb_notebook()) {

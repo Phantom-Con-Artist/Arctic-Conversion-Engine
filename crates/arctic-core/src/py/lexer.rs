@@ -1,16 +1,23 @@
 /// Stateful, tolerant Python line lexer for locating `# %%` cell boundaries.
 ///
-/// Tracks multiline string literals (`"""..."""`, `'''...'''`, plus backslash-continued
-/// single-line strings) so `# %%` inside string literals never splits a cell, while
-/// tolerating IPython magics, non-Python cell magics, and work-in-progress syntax errors.
+/// Tracks multiline string literals (`"""..."""`, `'''...'''`, backslash-continued
+/// single-line strings, and PEP 701 Python 3.12+ nested f-strings like `f"""{"""inner"""}"""`)
+/// so `# %%` inside string literals never splits a cell, while tolerating IPython magics,
+/// non-Python cell magics, and work-in-progress syntax errors.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LexState {
-    Normal,
-    SingleQuote { raw: bool },
-    DoubleQuote { raw: bool },
-    TripleSingle { raw: bool },
-    TripleDouble { raw: bool },
+struct StringKind {
+    quote: u8, // b'\'' or b'"'
+    triple: bool,
+    fstring: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContextFrame {
+    /// Inside a string literal.
+    String(StringKind),
+    /// Inside an `{ ... }` expression embedded within an f-string (tracks nested `{}` braces).
+    FStringExpr { brace_depth: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,10 +26,17 @@ pub struct LexedLine<'a> {
     pub line_number: usize,
     /// Line text without trailing `\n`.
     pub text: &'a str,
-    /// True iff the lexer was in `Normal` state at column 0 (not inside a multiline string).
+    /// True iff the lexer was at top-level (not inside any string/f-string) at column 0.
     pub in_normal_state: bool,
     /// True iff the lexer was in `Normal` state at column 0 and the line is a `# %%` delimiter.
     pub is_cell_delimiter: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LexResult<'a> {
+    pub lines: Vec<LexedLine<'a>>,
+    /// 1-based line number where an unclosed multiline string began, if EOF was reached inside one.
+    pub unclosed_string_line: Option<usize>,
 }
 
 /// Check if a line at column 0 is a valid `# %%` (or `#%%`) cell delimiter.
@@ -42,22 +56,15 @@ pub fn is_delimiter_line(line: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LexResult<'a> {
-    pub lines: Vec<LexedLine<'a>>,
-    /// 1-based line number where an unclosed multiline string began, if EOF was reached inside one.
-    pub unclosed_string_line: Option<usize>,
-}
-
 /// Lex LF-normalized Python source into annotated lines plus unclosed-string detection.
 pub fn lex_lines_with_info(source: &str) -> LexResult<'_> {
-    let mut state = LexState::Normal;
+    let mut stack: Vec<ContextFrame> = Vec::new();
     let mut string_open_line: Option<usize> = None;
     let mut out = Vec::new();
 
     for (idx, line) in source.split('\n').enumerate() {
         let line_number = idx + 1;
-        let in_normal = state == LexState::Normal;
+        let in_normal = stack.is_empty();
         let is_delim = in_normal && is_delimiter_line(line);
 
         out.push(LexedLine {
@@ -67,21 +74,21 @@ pub fn lex_lines_with_info(source: &str) -> LexResult<'_> {
             is_cell_delimiter: is_delim,
         });
 
-        // Delimiter lines are always comments, so state remains Normal.
+        // Delimiter lines are always comments, so stack remains empty.
         if !is_delim {
-            let next_state = advance_line_state(state, line);
-            if state == LexState::Normal && next_state != LexState::Normal {
+            let was_empty = stack.is_empty();
+            advance_line_stack(&mut stack, line);
+            if was_empty && !stack.is_empty() {
                 string_open_line = Some(line_number);
-            } else if next_state == LexState::Normal {
+            } else if stack.is_empty() {
                 string_open_line = None;
             }
-            state = next_state;
         }
     }
 
     LexResult {
         lines: out,
-        unclosed_string_line: if state != LexState::Normal {
+        unclosed_string_line: if !stack.is_empty() {
             string_open_line
         } else {
             None
@@ -98,116 +105,110 @@ fn is_string_prefix_char(b: u8) -> bool {
     matches!(b, b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U')
 }
 
-fn advance_line_state(mut state: LexState, line: &str) -> LexState {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        match state {
-            LexState::Normal => {
-                let b = bytes[i];
-                if b == b'#' {
-                    // Rest of line is a comment.
-                    break;
-                }
-                if b == b'\'' || b == b'"' {
-                    let raw = has_raw_prefix(bytes, i);
-                    let quote = b;
-                    if i + 2 < len && bytes[i + 1] == quote && bytes[i + 2] == quote {
-                        state = if quote == b'\'' {
-                            LexState::TripleSingle { raw }
-                        } else {
-                            LexState::TripleDouble { raw }
-                        };
-                        i += 3;
-                    } else {
-                        state = if quote == b'\'' {
-                            LexState::SingleQuote { raw }
-                        } else {
-                            LexState::DoubleQuote { raw }
-                        };
-                        i += 1;
-                    }
-                    continue;
-                }
-                i += 1;
-            }
-            LexState::SingleQuote { .. } => {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    state = LexState::Normal;
-                }
-                i += 1;
-            }
-            LexState::DoubleQuote { .. } => {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    state = LexState::Normal;
-                }
-                i += 1;
-            }
-            LexState::TripleSingle { .. } => {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if i + 2 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\''
-                {
-                    state = LexState::Normal;
-                    i += 3;
-                    continue;
-                }
-                i += 1;
-            }
-            LexState::TripleDouble { .. } => {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-                    state = LexState::Normal;
-                    i += 3;
-                    continue;
-                }
-                i += 1;
-            }
-        }
-    }
-
-    // Single-line strings only persist across newlines if ended with an odd number of backslashes.
-    match state {
-        LexState::SingleQuote { .. } | LexState::DoubleQuote { .. } => {
-            let trailing_backslashes = bytes.iter().rev().take_while(|&&b| b == b'\\').count();
-            if trailing_backslashes % 2 == 0 {
-                LexState::Normal
-            } else {
-                state
-            }
-        }
-        other => other,
-    }
-}
-
-/// Inspect up to 2 prefix characters immediately preceding a quote to see if it's a raw string.
-fn has_raw_prefix(bytes: &[u8], quote_idx: usize) -> bool {
+/// Inspect up to 2 prefix characters immediately preceding a quote.
+/// Returns `is_fstring`.
+fn inspect_string_prefix(bytes: &[u8], quote_idx: usize) -> bool {
     let mut start = quote_idx;
     while start > 0 && quote_idx - start < 2 && is_string_prefix_char(bytes[start - 1]) {
         start -= 1;
     }
-    // Ensure the prefix isn't part of a larger identifier (e.g., `var"..."`).
     if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
         return false;
     }
     bytes[start..quote_idx]
         .iter()
-        .any(|&b| b == b'r' || b == b'R')
+        .any(|&b| b == b'f' || b == b'F')
+}
+
+fn advance_line_stack(stack: &mut Vec<ContextFrame>, line: &str) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        match stack.last_mut() {
+            None | Some(ContextFrame::FStringExpr { .. }) => {
+                let b = bytes[i];
+                if b == b'#' {
+                    // Comment runs to end of line.
+                    break;
+                }
+                if let Some(ContextFrame::FStringExpr { brace_depth }) = stack.last_mut() {
+                    if b == b'{' {
+                        *brace_depth += 1;
+                        i += 1;
+                        continue;
+                    } else if b == b'}' {
+                        if *brace_depth == 0 {
+                            stack.pop();
+                        } else {
+                            *brace_depth -= 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                }
+                if b == b'\'' || b == b'"' {
+                    let fstring = inspect_string_prefix(bytes, i);
+                    let quote = b;
+                    let triple =
+                        i + 2 < len && bytes[i + 1] == quote && bytes[i + 2] == quote;
+                    stack.push(ContextFrame::String(StringKind {
+                        quote,
+                        triple,
+                        fstring,
+                    }));
+                    i += if triple { 3 } else { 1 };
+                    continue;
+                }
+                i += 1;
+            }
+            Some(ContextFrame::String(kind)) => {
+                let kind = *kind;
+                let b = bytes[i];
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if kind.fstring && b == b'{' {
+                    // `{{` is a literal brace inside an f-string.
+                    if i + 1 < len && bytes[i + 1] == b'{' {
+                        i += 2;
+                        continue;
+                    }
+                    stack.push(ContextFrame::FStringExpr { brace_depth: 0 });
+                    i += 1;
+                    continue;
+                }
+                if kind.triple {
+                    if i + 2 < len
+                        && bytes[i] == kind.quote
+                        && bytes[i + 1] == kind.quote
+                        && bytes[i + 2] == kind.quote
+                    {
+                        stack.pop();
+                        i += 3;
+                        continue;
+                    }
+                } else if b == kind.quote {
+                    stack.pop();
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    // Single-line (non-triple) strings only persist across newlines if ended with an odd number of backslashes.
+    if let Some(ContextFrame::String(kind)) = stack.last() {
+        if !kind.triple {
+            let trailing_backslashes = bytes.iter().rev().take_while(|&&b| b == b'\\').count();
+            if trailing_backslashes % 2 == 0 {
+                stack.pop();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -248,5 +249,19 @@ mod tests {
             .map(|l| l.line_number)
             .collect();
         assert_eq!(delims, vec![1, 5]);
+    }
+
+    #[test]
+    fn handles_pep701_nested_same_quote_triple_fstrings() {
+        let src = "# %%\nmsg = f\"\"\"{f\"\"\"inner\n# %%\n\"\"\"}\n# %%\nstill outer\"\"\"\n# %%\nx = 1";
+        let res = lex_lines_with_info(src);
+        assert_eq!(res.unclosed_string_line, None);
+        let delims: Vec<usize> = res
+            .lines
+            .iter()
+            .filter(|l| l.is_cell_delimiter)
+            .map(|l| l.line_number)
+            .collect();
+        assert_eq!(delims, vec![1, 7]);
     }
 }

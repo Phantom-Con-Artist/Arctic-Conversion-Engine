@@ -1,4 +1,6 @@
-use crate::ir::{CellType, ConvertOptions, Diagnostic, EngineResult, MetadataPolicy, NotebookIR};
+use crate::ir::{
+    CellType, ConvertOptions, Diagnostic, EngineResult, MetadataPolicy, NotebookIR, Severity,
+};
 use crate::normalize::apply_line_endings;
 use crate::py::frontmatter::emit_frontmatter;
 use crate::py::header::emit_cell_header;
@@ -13,6 +15,21 @@ pub fn emit_py(
 ) -> Result<EngineResult<String>, EngineError> {
     let mut out = String::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
+
+    // Warn if the notebook declares a non-Python kernel language (e.g., R, Julia, C++, JS).
+    if let Some(lang) = detect_declared_language(notebook) {
+        if !lang.eq_ignore_ascii_case("python") && !lang.eq_ignore_ascii_case("python3") {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                code: "NON_PYTHON_KERNEL".to_string(),
+                message: format!(
+                    "Notebook declares non-Python kernel language '{lang}'; emitting Python-style '# %%' comments."
+                ),
+                line: None,
+                cell_index: None,
+            });
+        }
+    }
 
     if options.metadata_policy == MetadataPolicy::All {
         if let Some(fm) = emit_frontmatter(&notebook.metadata) {
@@ -52,4 +69,19 @@ pub fn emit_py(
 
     let final_text = apply_line_endings(&out, options.line_endings, false);
     Ok(EngineResult::with_diagnostics(final_text, diagnostics))
+}
+
+fn detect_declared_language(notebook: &NotebookIR) -> Option<&str> {
+    notebook
+        .metadata
+        .get("kernelspec")
+        .and_then(|k| k.get("language"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            notebook
+                .metadata
+                .get("language_info")
+                .and_then(|l| l.get("name"))
+                .and_then(|v| v.as_str())
+        })
 }

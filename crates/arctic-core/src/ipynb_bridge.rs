@@ -9,14 +9,33 @@ use crate::normalize::{lines_to_source, normalize_input, source_to_lines};
 use crate::EngineError;
 
 /// Parse an `.ipynb` JSON string into `NotebookIR` using the `nbformat` crate.
-/// Automatically upgrades legacy v4.0–4.4 and v3 notebooks and surfaces v4.5 quirks as diagnostics.
+/// Automatically upgrades legacy v4.0–4.4 and v3 notebooks, surfaces v4.5 quirks as diagnostics,
+/// and falls back to per-output sanitization if a notebook contains non-standard/corrupt outputs.
 pub fn parse_ipynb(
     ipynb_json: &str,
     _options: &ConvertOptions,
 ) -> Result<EngineResult<NotebookIR>, EngineError> {
     let (cleaned, _) = normalize_input(ipynb_json);
-    let parsed = nbformat::parse_notebook(&cleaned)?;
     let mut diagnostics = Vec::new();
+
+    let parsed = match nbformat::parse_notebook(&cleaned) {
+        Ok(nb) => nb,
+        Err(orig_err) => {
+            if let Some((sanitized_json, mut sanitize_diags)) =
+                try_sanitize_corrupt_outputs(&cleaned)
+            {
+                match nbformat::parse_notebook(&sanitized_json) {
+                    Ok(nb) => {
+                        diagnostics.append(&mut sanitize_diags);
+                        nb
+                    }
+                    Err(_) => return Err(EngineError::Nbformat(orig_err)),
+                }
+            } else {
+                return Err(EngineError::Nbformat(orig_err));
+            }
+        }
+    };
 
     let mut missing_id_indices: HashSet<usize> = HashSet::new();
 
@@ -297,6 +316,53 @@ pub fn emit_ipynb(
 
     let json = nbformat::serialize_notebook(&nbformat::Notebook::V4(v4))?;
     Ok(EngineResult::with_diagnostics(json, diagnostics))
+}
+
+/// If a valid JSON v4 notebook fails strict `nbformat` deserialization due to one or more
+/// malformed/non-standard cell `outputs`, strip only the offending output entries and emit
+/// structured `SANITIZED_INVALID_OUTPUT` warnings so the user's code/markdown is never lost.
+fn try_sanitize_corrupt_outputs(json: &str) -> Option<(String, Vec<Diagnostic>)> {
+    let mut root: Value = serde_json::from_str(json).ok()?;
+    let nbformat_ver = root.get("nbformat")?.as_i64()?;
+    if nbformat_ver != 4 {
+        return None;
+    }
+
+    let cells = root.get_mut("cells")?.as_array_mut()?;
+    let mut diagnostics = Vec::new();
+    let mut modified = false;
+
+    for (cell_index, cell) in cells.iter_mut().enumerate() {
+        let Some(outputs) = cell.get_mut("outputs").and_then(|o| o.as_array_mut()) else {
+            continue;
+        };
+        let mut valid_outputs = Vec::with_capacity(outputs.len());
+        for (out_idx, out_val) in outputs.iter().enumerate() {
+            if serde_json::from_value::<Output>(out_val.clone()).is_ok() {
+                valid_outputs.push(out_val.clone());
+            } else {
+                modified = true;
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Warning,
+                    code: "SANITIZED_INVALID_OUTPUT".to_string(),
+                    message: format!(
+                        "Dropped malformed or non-standard output #{out_idx} in cell {cell_index} to preserve notebook."
+                    ),
+                    line: None,
+                    cell_index: Some(cell_index),
+                });
+            }
+        }
+        if valid_outputs.len() != outputs.len() {
+            *outputs = valid_outputs;
+        }
+    }
+
+    if !modified {
+        return None;
+    }
+
+    serde_json::to_string(&root).ok().map(|s| (s, diagnostics))
 }
 
 #[cfg(test)]

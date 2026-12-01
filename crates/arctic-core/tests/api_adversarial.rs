@@ -193,3 +193,100 @@ fn clear_outputs_on_change_option_works_in_merge() {
     assert_eq!(merged_ir.cells[1].execution_count, None);
     assert!(merged_ir.cells[1].outputs.as_ref().unwrap().is_empty());
 }
+
+#[test]
+fn sanitizes_corrupt_outputs_instead_of_failing_whole_notebook() {
+    let corrupt_nb = r#"{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "id": "c1",
+   "metadata": {},
+   "outputs": [
+    {"output_type": "stream", "name": "stdout", "text": ["good output\n"]},
+    {"output_type": "totally_custom_broken_widget", "weird_field": 12345}
+   ],
+   "source": ["print('important code')"]
+  }
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}"#;
+
+    let res = parse_ipynb(corrupt_nb, &ConvertOptions::default())
+        .expect("should recover notebook by dropping corrupt output");
+    assert_eq!(res.value.cells.len(), 1);
+    assert_eq!(res.value.cells[0].source, "print('important code')");
+    // Good output survived, corrupt output safely dropped without failing the notebook!
+    assert_eq!(res.value.cells[0].outputs.as_ref().unwrap().len(), 1);
+}
+
+#[test]
+fn warns_on_non_python_kernel_during_py_emit() {
+    let r_nb = r#"{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "r1",
+   "metadata": {},
+   "outputs": [],
+   "source": ["x <- c(1, 2, 3)"]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {"display_name": "R", "language": "R", "name": "ir"}
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}"#;
+
+    let res = ipynb_to_py(r_nb, &ConvertOptions::default()).expect("emit should succeed");
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "NON_PYTHON_KERNEL"));
+}
+
+#[test]
+fn ipython_magic_policy_is_bidirectional() {
+    let opts = ConvertOptions {
+        magic_policy: arctic_core::MagicPolicy::Ipython,
+        ..ConvertOptions::default()
+    };
+    let nb = r#"{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "m1",
+   "metadata": {},
+   "outputs": [],
+   "source": ["%matplotlib inline\n", "!pip install numpy\n", "x = 1"]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "m2",
+   "metadata": {},
+   "outputs": [],
+   "source": ["%%bash\n", "echo hello"]
+  }
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 5
+}"#;
+
+    let py = ipynb_to_py(nb, &opts).unwrap().value;
+    assert!(py.contains("get_ipython().run_line_magic"));
+    assert!(py.contains("get_ipython().system"));
+    assert!(py.contains("get_ipython().run_cell_magic"));
+
+    let back = arctic_core::py_to_ipynb(&py, &opts).unwrap().value;
+    let rt = parse_ipynb(&back, &opts).unwrap().value;
+    assert_eq!(rt.cells[0].source, "%matplotlib inline\n!pip install numpy\nx = 1");
+    assert_eq!(rt.cells[1].source, "%%bash\necho hello");
+}

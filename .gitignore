@@ -5,6 +5,7 @@ Cargo.lock
 **/node_modules
 packages/electron-bridge/wasm
 packages/electron-bridge/wasm-bundler
+test-corpus/
 *.proptest-regressions
 .DS_Store
 *.swp

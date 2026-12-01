@@ -205,9 +205,12 @@ pub fn transform_code_for_py(
     }
 }
 
-/// Restore commented IPython magics when parsing `.py` -> `.ipynb` under `MagicPolicy::Comment`.
-/// Strictly inverse to `transform_code_for_py(..., MagicPolicy::Comment)`.
+/// Restore IPython magics when parsing `.py` -> `.ipynb` under `MagicPolicy::Comment`
+/// or `MagicPolicy::Ipython`.
 pub fn restore_code_from_py(source: &str, policy: MagicPolicy) -> String {
+    if policy == MagicPolicy::Ipython {
+        return restore_ipython_calls(source);
+    }
     if policy != MagicPolicy::Comment {
         return source.to_string();
     }
@@ -257,6 +260,81 @@ fn split_magic_name_args(s: &str) -> (&str, &str) {
 
 fn py_quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+}
+
+/// Reverse `get_ipython().run_cell_magic(...)`, `run_line_magic(...)`, and `system(...)`
+/// back to `%%...`, `%...`, and `!...` when `MagicPolicy::Ipython` is active.
+fn restore_ipython_calls(source: &str) -> String {
+    let trimmed = source.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("get_ipython().run_cell_magic(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        if let Ok(serde_json::Value::Array(args)) =
+            serde_json::from_str::<serde_json::Value>(&format!("[{inner}]"))
+        {
+            if args.len() == 3 {
+                if let (Some(name), Some(magic_args), Some(body)) = (
+                    args[0].as_str(),
+                    args[1].as_str(),
+                    args[2].as_str(),
+                ) {
+                    let header = if magic_args.is_empty() {
+                        format!("%%{name}")
+                    } else {
+                        format!("%%{name} {magic_args}")
+                    };
+                    return if body.is_empty() {
+                        header
+                    } else {
+                        format!("{header}\n{body}")
+                    };
+                }
+            }
+        }
+    }
+
+    source
+        .split('\n')
+        .map(|line| {
+            let indent_len = line.len() - line.trim_start().len();
+            let indent = &line[..indent_len];
+            let rest = line[indent_len..].trim_end();
+
+            if let Some(inner) = rest
+                .strip_prefix("get_ipython().system(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                if let Ok(serde_json::Value::String(cmd)) = serde_json::from_str(inner) {
+                    return format!("{indent}!{cmd}");
+                }
+            }
+
+            if let Some(inner) = rest
+                .strip_prefix("get_ipython().run_line_magic(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                if let Ok(serde_json::Value::Array(args)) =
+                    serde_json::from_str(&format!("[{inner}]"))
+                {
+                    if args.len() == 2 {
+                        if let (Some(name), Some(magic_args)) =
+                            (args[0].as_str(), args[1].as_str())
+                        {
+                            return if magic_args.is_empty() {
+                                format!("{indent}%{name}")
+                            } else {
+                                format!("{indent}%{name} {magic_args}")
+                            };
+                        }
+                    }
+                }
+            }
+
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
