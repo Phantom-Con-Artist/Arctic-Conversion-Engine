@@ -1,0 +1,10 @@
+/target
+Cargo.lock
+**/pkg
+**/dist
+**/node_modules
+packages/electron-bridge/wasm
+packages/electron-bridge/wasm-bundler
+*.proptest-regressions
+.DS_Store
+*.swp

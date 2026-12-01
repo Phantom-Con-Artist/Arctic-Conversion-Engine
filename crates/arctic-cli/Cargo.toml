@@ -1,0 +1,13 @@
+[package]
+name = "arctic-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for Arctic Conversion Engine"
+
+[[bin]]
+name = "arctic"
+path = "src/main.rs"
+
+[dependencies]
+arctic-core = { workspace = true }
